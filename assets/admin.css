@@ -646,6 +646,171 @@ textarea:focus-visible,
     .hide-mobile { display: inline; }
 }
 
+/* Searchable Folder Picker & Page Search Toolbar */
+.filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 16px;
+}
+.filter-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 auto;
+}
+.search-box {
+    position: relative;
+    flex: 1 1 240px;
+    max-width: 360px;
+}
+.search-box .search-icon {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-muted);
+    pointer-events: none;
+}
+.search-box .input {
+    padding-left: 38px;
+    padding-right: 38px;
+}
+.search-clear {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    min-width: 38px;
+    min-height: 38px;
+    border: 0;
+    background: transparent;
+    border-radius: var(--radius-sm);
+    color: var(--ink-muted);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+.search-clear.is-visible { display: inline-flex; }
+
+.folder-picker { position: relative; }
+.folder-trigger {
+    min-width: 210px;
+    max-width: min(300px, 75vw);
+    justify-content: space-between;
+}
+.folder-trigger-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+}
+.folder-trigger-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.folder-count-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    background: var(--surface-subtle);
+    color: var(--ink-secondary);
+    flex-shrink: 0;
+}
+.folder-popover {
+    position: absolute;
+    left: 0;
+    top: calc(100% + 6px);
+    width: min(320px, calc(100vw - 32px));
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+    z-index: 65;
+    transform-origin: top left;
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+    pointer-events: none;
+    transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.folder-popover.is-open {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    pointer-events: auto;
+}
+.folder-popover-search {
+    padding: 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+}
+.folder-popover-list {
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 6px;
+}
+.folder-option {
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    transition: background-color 120ms ease, color 120ms ease;
+}
+.folder-option-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.folder-option-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.folder-option.is-selected {
+    background: var(--accent-soft);
+    color: #1e40af;
+    font-weight: 700;
+}
+.folder-option.is-selected .folder-count-pill {
+    background: #dbeafe;
+    color: #1e3a8a;
+}
+.folder-option.is-highlighted {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+    .folder-option:hover:not(.is-selected) {
+        background: var(--surface-subtle);
+        color: var(--ink);
+    }
+}
+
+@media (max-width: 639px) {
+    .search-box { max-width: none; width: 100%; flex-basis: 100%; }
+}
+
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
         animation-duration: 0.01ms !important;

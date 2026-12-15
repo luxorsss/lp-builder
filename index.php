@@ -62,11 +62,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-$stmtFolders = $pdo->prepare("SELECT id, name FROM projects WHERE user_id = ? ORDER BY name ASC");
+$stmtFolders = $pdo->prepare("
+    SELECT p.id, p.name, COUNT(lp.id) AS page_count
+    FROM projects p
+    LEFT JOIN landing_pages lp ON lp.project_id = p.id AND lp.user_id = p.user_id
+    WHERE p.user_id = ?
+    GROUP BY p.id, p.name
+    ORDER BY p.name ASC
+");
 $stmtFolders->execute([$userId]);
 $folders = $stmtFolders->fetchAll(PDO::FETCH_ASSOC);
 
-$activeFolder = isset($_GET['folder']) ? (int)$_GET['folder'] : 0;
+$stmtCounts = $pdo->prepare("
+    SELECT
+        COUNT(*) AS all_count,
+        COALESCE(SUM(CASE WHEN project_id IS NULL OR project_id = 0 THEN 1 ELSE 0 END), 0) AS unassigned_count
+    FROM landing_pages
+    WHERE user_id = ?
+");
+$stmtCounts->execute([$userId]);
+$globalCounts = $stmtCounts->fetch(PDO::FETCH_ASSOC) ?: ['all_count' => 0, 'unassigned_count' => 0];
+$allPagesCount = (int)$globalCounts['all_count'];
+$unassignedCount = (int)$globalCounts['unassigned_count'];
+
+$rawFolderParam = trim((string)($_GET['folder'] ?? ''));
+$isUnassignedFilter = ($rawFolderParam === 'unassigned');
+$activeFolder = (!$isUnassignedFilter && ctype_digit($rawFolderParam)) ? (int)$rawFolderParam : 0;
+$searchQuery = trim((string)($_GET['q'] ?? ''));
+
+$activeFolderLabel = 'Semua Halaman';
+$activeFolderCount = $allPagesCount;
+$activeFolderIcon = 'layers';
+
+if ($isUnassignedFilter) {
+    $activeFolderLabel = 'Tanpa Folder';
+    $activeFolderCount = $unassignedCount;
+    $activeFolderIcon = 'folder_off';
+} elseif ($activeFolder > 0) {
+    foreach ($folders as $fRow) {
+        if ((int)$fRow['id'] === $activeFolder) {
+            $activeFolderLabel = (string)$fRow['name'];
+            $activeFolderCount = (int)$fRow['page_count'];
+            $activeFolderIcon = 'folder';
+            break;
+        }
+    }
+}
 
 $query = "
     SELECT lp.*, p.name AS project_name, pp.clarity_project_id
@@ -76,7 +117,9 @@ $query = "
     WHERE lp.user_id = ?
 ";
 $params = [$userId];
-if ($activeFolder > 0) {
+if ($isUnassignedFilter) {
+    $query .= " AND (lp.project_id IS NULL OR lp.project_id = 0)";
+} elseif ($activeFolder > 0) {
     $query .= " AND lp.project_id = ?";
     $params[] = $activeFolder;
 }
@@ -89,6 +132,7 @@ $pages = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $totalPages = count($pages);
 $publishedPages = count(array_filter($pages, fn($p) => ($p['status'] ?? '') === 'published'));
 $draftPages = $totalPages - $publishedPages;
+$currentFilterQs = $isUnassignedFilter ? '?folder=unassigned' : ($activeFolder > 0 ? '?folder=' . $activeFolder : '');
 
 $msgMap = [
     'deleted' => ['type' => 'success', 'text' => 'Halaman berhasil dihapus.'],
@@ -145,7 +189,7 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
                     <span class="material-symbols-outlined" aria-hidden="true"><?= $flash['type'] === 'error' ? 'error' : 'check_circle' ?></span>
                     <span><?= htmlspecialchars($flash['text'], ENT_QUOTES, 'UTF-8') ?></span>
                 </div>
-                <a href="index.php<?= $activeFolder > 0 ? '?folder=' . $activeFolder : '' ?>" class="btn btn-ghost btn-icon" aria-label="Tutup pesan">
+                <a href="index.php<?= $currentFilterQs ?>" class="btn btn-ghost btn-icon" aria-label="Tutup pesan">
                     <span class="material-symbols-outlined" aria-hidden="true">close</span>
                 </a>
             </div>
@@ -155,7 +199,7 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
             <div>
                 <h1 class="page-title">Landing Pages</h1>
                 <div class="summary-strip" style="margin-top:6px;">
-                    <span>Total: <strong style="color:var(--ink);"><?= $totalPages ?></strong></span>
+                    <span>Menampilkan: <strong id="visibleCountNum" style="color:var(--ink);"><?= $totalPages ?></strong></span>
                     <span aria-hidden="true">·</span>
                     <span>Aktif: <strong style="color:var(--success-ink);"><?= $publishedPages ?></strong></span>
                     <span aria-hidden="true">·</span>
@@ -169,38 +213,135 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
             </a>
         </div>
 
-        <div class="toolbar-row">
-            <div class="chip-row" role="navigation" aria-label="Filter folder">
-                <a href="index.php" class="chip <?= $activeFolder === 0 ? 'is-active' : '' ?>">
-                    Semua Halaman
-                </a>
+        <div class="filter-bar">
+            <div class="filter-group">
+                <!-- Searchable Folder Combobox Popover (scales to 50-200+ folders) -->
+                <div class="folder-picker" id="folderPickerWrap">
+                    <button
+                        type="button"
+                        id="folderPickerBtn"
+                        class="btn btn-secondary folder-trigger"
+                        aria-haspopup="listbox"
+                        aria-expanded="false"
+                        aria-controls="folderPopover"
+                        onclick="toggleFolderPopover()"
+                    >
+                        <span class="folder-trigger-label">
+                            <span class="material-symbols-outlined" style="color:var(--accent);" aria-hidden="true"><?= $activeFolderIcon ?></span>
+                            <span class="folder-trigger-name"><?= htmlspecialchars($activeFolderLabel, ENT_QUOTES, 'UTF-8') ?></span>
+                        </span>
+                        <span style="display:inline-flex;align-items:center;gap:4px;">
+                            <span class="folder-count-pill"><?= $activeFolderCount ?></span>
+                            <span class="material-symbols-outlined" aria-hidden="true">expand_more</span>
+                        </span>
+                    </button>
 
-                <?php foreach ($folders as $f):
-                    $fid = (int)$f['id'];
-                    $isActive = ($activeFolder === $fid);
-                ?>
-                    <a href="index.php?folder=<?= $fid ?>" class="chip <?= $isActive ? 'is-active' : '' ?>">
-                        <span class="material-symbols-outlined" aria-hidden="true">folder</span>
-                        <span><?= htmlspecialchars((string)$f['name'], ENT_QUOTES, 'UTF-8') ?></span>
-                    </a>
-                <?php endforeach; ?>
+                    <div id="folderPopover" class="folder-popover" role="region" aria-label="Pilih atau cari folder">
+                        <div class="folder-popover-search">
+                            <input
+                                type="search"
+                                id="folderSearchInput"
+                                class="input"
+                                style="min-height:38px;padding:6px 10px;font-size:13px;"
+                                placeholder="Cari dari <?= count($folders) ?> folder..."
+                                autocomplete="off"
+                                aria-label="Ketik nama folder"
+                            >
+                        </div>
+                        <div class="folder-popover-list" id="folderOptionList" role="listbox">
+                            <a
+                                href="index.php"
+                                role="option"
+                                aria-selected="<?= (!$isUnassignedFilter && $activeFolder === 0) ? 'true' : 'false' ?>"
+                                data-folder-name="semua halaman"
+                                class="folder-option <?= (!$isUnassignedFilter && $activeFolder === 0) ? 'is-selected' : '' ?>"
+                            >
+                                <span class="folder-option-main">
+                                    <span class="material-symbols-outlined" aria-hidden="true">layers</span>
+                                    <span class="folder-option-name">Semua Halaman</span>
+                                </span>
+                                <span class="folder-count-pill"><?= $allPagesCount ?></span>
+                            </a>
 
-                <button type="button" class="chip chip-add" onclick="openFolderModal()">
-                    <span class="material-symbols-outlined" aria-hidden="true">create_new_folder</span>
+                            <a
+                                href="index.php?folder=unassigned"
+                                role="option"
+                                aria-selected="<?= $isUnassignedFilter ? 'true' : 'false' ?>"
+                                data-folder-name="tanpa folder belum dikelompokkan"
+                                class="folder-option <?= $isUnassignedFilter ? 'is-selected' : '' ?>"
+                            >
+                                <span class="folder-option-main">
+                                    <span class="material-symbols-outlined" aria-hidden="true">folder_off</span>
+                                    <span class="folder-option-name">Tanpa Folder</span>
+                                </span>
+                                <span class="folder-count-pill"><?= $unassignedCount ?></span>
+                            </a>
+
+                            <?php if (!empty($folders)): ?>
+                                <div class="menu-sep" id="folderListDivider" role="separator"></div>
+                                <?php foreach ($folders as $f):
+                                    $fid = (int)$f['id'];
+                                    $fname = (string)$f['name'];
+                                    $fcount = (int)$f['page_count'];
+                                    $isSel = ($activeFolder === $fid);
+                                ?>
+                                    <a
+                                        href="index.php?folder=<?= $fid ?>"
+                                        role="option"
+                                        aria-selected="<?= $isSel ? 'true' : 'false' ?>"
+                                        data-folder-name="<?= htmlspecialchars(strtolower($fname), ENT_QUOTES, 'UTF-8') ?>"
+                                        class="folder-option folder-user-item <?= $isSel ? 'is-selected' : '' ?>"
+                                    >
+                                        <span class="folder-option-main">
+                                            <span class="material-symbols-outlined" aria-hidden="true">folder</span>
+                                            <span class="folder-option-name"><?= htmlspecialchars($fname, ENT_QUOTES, 'UTF-8') ?></span>
+                                        </span>
+                                        <span class="folder-count-pill"><?= $fcount ?></span>
+                                    </a>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+
+                            <div id="folderSearchEmpty" style="display:none;padding:18px 12px;text-align:center;font-size:13px;color:var(--ink-muted);">
+                                Folder tidak ditemukan.
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Locked + Folder button: never pushed off-screen -->
+                <button type="button" class="btn btn-subtle" onclick="openFolderModal()">
+                    <span class="material-symbols-outlined" style="color:var(--success-ink);" aria-hidden="true">create_new_folder</span>
                     <span>Folder Baru</span>
                 </button>
+
+                <?php if ($activeFolder > 0): ?>
+                    <form method="POST" onsubmit="return confirm('Hapus folder aktif ini? Halaman di dalamnya tidak ikut terhapus.');" style="margin:0;">
+                        <?= csrfField() ?>
+                        <input type="hidden" name="delete_folder_id" value="<?= $activeFolder ?>">
+                        <button type="submit" class="btn btn-danger-soft" title="Hapus folder aktif">
+                            <span class="material-symbols-outlined" aria-hidden="true">folder_delete</span>
+                            <span class="hide-mobile">Hapus Folder</span>
+                        </button>
+                    </form>
+                <?php endif; ?>
             </div>
 
-            <?php if ($activeFolder > 0): ?>
-                <form method="POST" onsubmit="return confirm('Hapus folder aktif ini? Halaman di dalamnya tidak ikut terhapus.');" style="margin:0;">
-                    <?= csrfField() ?>
-                    <input type="hidden" name="delete_folder_id" value="<?= $activeFolder ?>">
-                    <button type="submit" class="btn btn-danger-soft">
-                        <span class="material-symbols-outlined" aria-hidden="true">folder_delete</span>
-                        <span>Hapus Folder Ini</span>
-                    </button>
-                </form>
-            <?php endif; ?>
+            <!-- Instant LP Search (Judul / Slug / Folder) -->
+            <div class="search-box">
+                <span class="material-symbols-outlined search-icon" aria-hidden="true">search</span>
+                <input
+                    type="search"
+                    id="pageSearchInput"
+                    class="input"
+                    placeholder="Cari judul atau /slug..."
+                    value="<?= htmlspecialchars($searchQuery, ENT_QUOTES, 'UTF-8') ?>"
+                    autocomplete="off"
+                    aria-label="Cari halaman berdasarkan judul atau slug"
+                >
+                <button type="button" id="pageSearchClear" class="search-clear" onclick="clearPageSearch()" aria-label="Bersihkan pencarian">
+                    <span class="material-symbols-outlined" style="font-size:18px;" aria-hidden="true">close</span>
+                </button>
+            </div>
         </div>
 
         <?php if (empty($pages)): ?>
@@ -208,10 +349,10 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
                 <div class="empty-icon">
                     <span class="material-symbols-outlined" style="font-size:26px;" aria-hidden="true">post_add</span>
                 </div>
-                <h2 class="empty-title"><?= $activeFolder > 0 ? 'Folder ini belum berisi halaman' : 'Belum ada landing page' ?></h2>
+                <h2 class="empty-title"><?= ($activeFolder > 0 || $isUnassignedFilter) ? 'Kategori ini belum berisi halaman' : 'Belum ada landing page' ?></h2>
                 <p class="empty-desc">
-                    <?= $activeFolder > 0
-                        ? 'Buat halaman baru atau pindahkan halaman yang ada ke folder ini lewat pengaturan editor.'
+                    <?= ($activeFolder > 0 || $isUnassignedFilter)
+                        ? 'Pilih folder lain di pemilih folder atau buat halaman baru.'
                         : 'Buat halaman pertama Anda menggunakan Visual Builder atau Mode Pure HTML.' ?>
                 </p>
                 <a href="pages/builder.php" class="btn btn-primary">
@@ -220,13 +361,14 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
                 </a>
             </div>
         <?php else: ?>
-            <div class="card">
+            <div class="card" id="pagesCardList">
                 <?php foreach ($pages as $p):
                     $pid = (int)$p['id'];
                     $isPub = (($p['status'] ?? '') === 'published');
                     $clarityId = trim((string)($p['clarity_project_id'] ?? ''));
+                    $searchIndex = strtolower(trim((string)$p['title'] . ' /' . (string)$p['slug'] . ' ' . (string)($p['project_name'] ?? '')));
                 ?>
-                    <div class="list-row">
+                    <div class="list-row lp-item-row" data-search="<?= htmlspecialchars($searchIndex, ENT_QUOTES, 'UTF-8') ?>">
                         <div class="row-main">
                             <div class="row-icon" aria-hidden="true">
                                 <span class="material-symbols-outlined"><?= !empty($p['is_pure_html']) ? 'code' : 'web' ?></span>
@@ -339,6 +481,14 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
                         </div>
                     </div>
                 <?php endforeach; ?>
+                <div id="pageSearchEmpty" class="empty-box" style="display:none;">
+                    <div class="empty-icon">
+                        <span class="material-symbols-outlined" style="font-size:26px;" aria-hidden="true">search_off</span>
+                    </div>
+                    <h2 class="empty-title">Tidak ada halaman yang cocok</h2>
+                    <p class="empty-desc">Coba kata kunci judul atau slug lain, atau bersihkan kotak pencarian.</p>
+                    <button type="button" class="btn btn-secondary" onclick="clearPageSearch()">Reset Pencarian</button>
+                </div>
             </div>
         <?php endif; ?>
     </main>
@@ -377,6 +527,8 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
     </div>
 
     <script>
+        let folderHighlightIdx = -1;
+
         function closeAllDropdowns() {
             document.querySelectorAll('.dropdown-menu.is-open').forEach(function (el) {
                 el.classList.remove('is-open');
@@ -386,9 +538,109 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
             });
         }
 
+        function closeFolderPopover(restoreFocus) {
+            const pop = document.getElementById('folderPopover');
+            const btn = document.getElementById('folderPickerBtn');
+            if (!pop || !pop.classList.contains('is-open')) return;
+            pop.classList.remove('is-open');
+            btn.setAttribute('aria-expanded', 'false');
+            folderHighlightIdx = -1;
+            clearFolderHighlight();
+            if (restoreFocus) btn.focus();
+        }
+
+        function toggleFolderPopover() {
+            const pop = document.getElementById('folderPopover');
+            const btn = document.getElementById('folderPickerBtn');
+            const wasOpen = pop.classList.contains('is-open');
+            closeAllDropdowns();
+            if (wasOpen) {
+                closeFolderPopover(false);
+                return;
+            }
+            pop.classList.add('is-open');
+            btn.setAttribute('aria-expanded', 'true');
+            const searchIn = document.getElementById('folderSearchInput');
+            searchIn.value = '';
+            filterFolderOptions('');
+            requestAnimationFrame(function () {
+                searchIn.focus();
+            });
+        }
+
+        function getVisibleFolderOptions() {
+            return Array.from(document.querySelectorAll('#folderOptionList .folder-option')).filter(function (el) {
+                return el.style.display !== 'none';
+            });
+        }
+
+        function clearFolderHighlight() {
+            document.querySelectorAll('#folderOptionList .folder-option.is-highlighted').forEach(function (el) {
+                el.classList.remove('is-highlighted');
+            });
+        }
+
+        function filterFolderOptions(rawTerm) {
+            const term = rawTerm.trim().toLowerCase();
+            let visibleUserCount = 0;
+            let visibleTotal = 0;
+
+            document.querySelectorAll('#folderOptionList .folder-option').forEach(function (opt) {
+                const hay = opt.getAttribute('data-folder-name') || '';
+                const match = term === '' || hay.indexOf(term) !== -1;
+                opt.style.display = match ? 'flex' : 'none';
+                if (match) {
+                    visibleTotal++;
+                    if (opt.classList.contains('folder-user-item')) visibleUserCount++;
+                }
+            });
+
+            const divider = document.getElementById('folderListDivider');
+            if (divider) {
+                divider.style.display = visibleUserCount > 0 ? 'block' : 'none';
+            }
+            document.getElementById('folderSearchEmpty').style.display = visibleTotal === 0 ? 'block' : 'none';
+            folderHighlightIdx = -1;
+            clearFolderHighlight();
+        }
+
+        function applyPageSearch() {
+            const inp = document.getElementById('pageSearchInput');
+            if (!inp) return;
+            const term = inp.value.trim().toLowerCase();
+            const clearBtn = document.getElementById('pageSearchClear');
+            if (clearBtn) clearBtn.classList.toggle('is-visible', term.length > 0);
+
+            const rows = document.querySelectorAll('.lp-item-row');
+            if (rows.length === 0) return;
+
+            let shown = 0;
+            rows.forEach(function (row) {
+                const hay = row.getAttribute('data-search') || '';
+                const match = term === '' || hay.indexOf(term) !== -1;
+                row.style.display = match ? 'flex' : 'none';
+                if (match) shown++;
+            });
+
+            const countEl = document.getElementById('visibleCountNum');
+            if (countEl) countEl.textContent = String(shown);
+
+            const emptyEl = document.getElementById('pageSearchEmpty');
+            if (emptyEl) emptyEl.style.display = shown === 0 ? 'block' : 'none';
+        }
+
+        function clearPageSearch() {
+            const inp = document.getElementById('pageSearchInput');
+            if (!inp) return;
+            inp.value = '';
+            applyPageSearch();
+            inp.focus();
+        }
+
         function toggleDropdown(id, triggerBtn) {
             const dropdown = document.getElementById('drop-' + id);
             const wasOpen = dropdown.classList.contains('is-open');
+            closeFolderPopover(false);
             closeAllDropdowns();
             if (!wasOpen) {
                 dropdown.classList.add('is-open');
@@ -397,13 +649,14 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
         }
 
         function openFolderModal() {
+            closeFolderPopover(false);
             closeAllDropdowns();
             const modal = document.getElementById('modalAddFolder');
             modal.classList.add('is-open');
             modal.setAttribute('aria-hidden', 'false');
-            setTimeout(function () {
+            requestAnimationFrame(function () {
                 document.getElementById('folderNameInput').focus();
-            }, 40);
+            });
         }
 
         function closeFolderModal() {
@@ -412,9 +665,43 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
             modal.setAttribute('aria-hidden', 'true');
         }
 
+        document.getElementById('folderSearchInput')?.addEventListener('input', function (e) {
+            filterFolderOptions(e.target.value);
+        });
+
+        document.getElementById('folderPopover')?.addEventListener('keydown', function (e) {
+            const opts = getVisibleFolderOptions();
+            if (opts.length === 0) return;
+
+            if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                folderHighlightIdx = (folderHighlightIdx + 1) % opts.length;
+                clearFolderHighlight();
+                opts[folderHighlightIdx].classList.add('is-highlighted');
+                opts[folderHighlightIdx].scrollIntoView({ block: 'nearest' });
+            } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                folderHighlightIdx = (folderHighlightIdx <= 0) ? (opts.length - 1) : (folderHighlightIdx - 1);
+                clearFolderHighlight();
+                opts[folderHighlightIdx].classList.add('is-highlighted');
+                opts[folderHighlightIdx].scrollIntoView({ block: 'nearest' });
+            } else if (e.key === 'Enter') {
+                const target = folderHighlightIdx >= 0 ? opts[folderHighlightIdx] : opts[0];
+                if (target) {
+                    e.preventDefault();
+                    window.location.href = target.href;
+                }
+            }
+        });
+
+        document.getElementById('pageSearchInput')?.addEventListener('input', applyPageSearch);
+
         document.addEventListener('click', function (e) {
             if (!e.target.closest('.menu-wrap')) {
                 closeAllDropdowns();
+            }
+            if (!e.target.closest('#folderPickerWrap')) {
+                closeFolderPopover(false);
             }
             const modal = document.getElementById('modalAddFolder');
             if (e.target === modal) {
@@ -424,10 +711,13 @@ $flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
 
         document.addEventListener('keydown', function (e) {
             if (e.key === 'Escape') {
+                closeFolderPopover(true);
                 closeAllDropdowns();
                 closeFolderModal();
             }
         });
+
+        applyPageSearch();
     </script>
 </body>
 </html>
