@@ -63,4 +63,4 @@ curl_setopt($ch, CURLOPT_HTTPHEADER, [
     'Authorization: Bearer ' . $pix['capi_access_token'],
 ]);
 curl_exec($ch);
-curl_close($ch);
+unset($ch);

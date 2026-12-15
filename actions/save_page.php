@@ -70,7 +70,7 @@ if (!$next_schedule_time) {
 $is_pure_html = !empty($settings['is_pure_html']) ? 1 : 0;
 $pure_html_content = (string)($settings['pure_html_content'] ?? '');
 
-$allowed_types = ['header', 'paragraph', 'divider', 'image', 'youtube', 'button', 'form', 'faq', 'html', 'video', 'audio', 'iframe'];
+$allowed_types = ['header', 'paragraph', 'divider', 'image', 'youtube', 'button', 'form', 'faq', 'html', 'testimonial'];
 
 try {
     if ($page_id > 0) {

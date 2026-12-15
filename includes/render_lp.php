@@ -215,7 +215,8 @@ function renderLandingPageHTML(array $page, array $elements, array $pix, array $
 
             case 'divider':
                 $thickness = preg_replace('/[^0-9]/', '', (string)($styles['thickness'] ?? '2')) ?: '2';
-                $divStyle = in_array($styles['divider_style'] ?? 'solid', ['solid', 'dashed', 'dotted'], true) ? $styles['divider_style'] : 'solid';
+                $rawDivStyle = (string)($styles['divider_style'] ?? 'solid');
+                $divStyle = in_array($rawDivStyle, ['solid', 'dashed', 'dotted'], true) ? $rawDivStyle : 'solid';
                 $margin = (int)($styles['margin'] ?? 20);
                 echo "<div class='divider-element' style='margin:{$margin}px 0;'><hr style='border:0;height:0;border-top:{$thickness}px {$divStyle} " . htmlspecialchars($textColor, ENT_QUOTES, 'UTF-8') . ";margin:0;'></div>";
                 break;

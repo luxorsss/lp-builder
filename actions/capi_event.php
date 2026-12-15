@@ -87,7 +87,7 @@ if ($pix['capi_endpoint'] !== '' && $pix['capi_access_token'] !== '') {
 
     $response_body = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    unset($ch);
 
     if ($http_code >= 200 && $http_code < 300) {
         echo json_encode(['status' => 'success', 'message' => 'Event sent to Meta CAPI']);
