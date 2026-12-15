@@ -1,3 +1,5 @@
 includes/config.php
-logo.ico*.bak
+*.bak
+*.bk
 *.zip
+.DS_Store

@@ -1,10 +1,19 @@
+Options -Indexes
 RewriteEngine On
 
-# Redirect URL lama ke URL baru (opsional)
+# Blokir akses publik ke direktori internal & git
+RewriteRule ^(\.git|includes|cron)(/|$) - [F,L]
+
+# Blokir file sensitif, backup, arsip, dan dokumentasi internal
+<FilesMatch "(^\.|^DESIGN\.md$|\.(bak|bk|zip|sql|log|env|md)$)">
+    Require all denied
+</FilesMatch>
+
+# Redirect URL lama ke URL baru
 RewriteCond %{THE_REQUEST} \s/view_page\.php\?slug=([^\s&]+) [NC]
 RewriteRule ^ /%1? [R=301,L]
 
-# Rewrite URL baru ke file view_page.php
+# Rewrite URL slug publik ke view_page.php
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule ^([^/]+)/?$ view_page.php?slug=$1 [L,QSA]

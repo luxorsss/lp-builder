@@ -1,342 +1,431 @@
 <?php
-require_once 'includes/config.php';
-require_once 'includes/auth.php';
+require_once __DIR__ . '/includes/config.php';
+require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/functions.php';
 
 requireLogin();
 $user = getCurrentUser($pdo);
+$userId = (int)$user['id'];
 
-// Handle Hapus Halaman
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_id'])) {
-    $delete_id = (int)$_POST['delete_id'];
-    $stmt = $pdo->prepare("DELETE FROM landing_pages WHERE id = ? AND user_id = ?");
-    $stmt->execute([$delete_id, $user['id']]);
-    
-    // Hapus elemen terkait
-    $stmtEl = $pdo->prepare("DELETE FROM page_elements WHERE page_id = ?");
-    $stmtEl->execute([$delete_id]);
-    
-    header("Location: index.php?msg=deleted");
-    exit;
-}
+updateScheduledStatus($pdo, $userId);
 
-// Handle Ubah Status Manual (Dashboard)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['toggle_status'])) {
-    $page_id = (int)$_POST['page_id'];
-    $new_status = $_POST['new_status'];
-    
-    // Update status utama sekaligus reset kolom jadwal agar tidak bentrok di kemudian hari
-    $stmt = $pdo->prepare("
-        UPDATE landing_pages 
-        SET status = ?, 
-            next_scheduled_status = NULL, 
-            next_schedule_time = NULL 
-        WHERE id = ? AND user_id = ?
-    ");
-    $stmt->execute([$new_status, $page_id, $user['id']]);
-    header("Location: index.php?msg=status_updated");
-    exit;
-}
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    requireCsrf();
 
-// Handle Tambah Folder Baru
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['add_folder'])) {
-    $folder_name = trim($_POST['folder_name']);
-    if (!empty($folder_name)) {
-        $stmt = $pdo->prepare("INSERT INTO projects (user_id, name) VALUES (?, ?)");
-        $stmt->execute([$user['id'], $folder_name]);
-        header("Location: index.php?msg=folder_added");
+    if (isset($_POST['delete_id'])) {
+        $deleteId = (int)$_POST['delete_id'];
+        $stmt = $pdo->prepare("DELETE FROM landing_pages WHERE id = ? AND user_id = ?");
+        $stmt->execute([$deleteId, $userId]);
+        if ($stmt->rowCount() > 0) {
+            $pdo->prepare("DELETE FROM page_elements WHERE page_id = ?")->execute([$deleteId]);
+        }
+        header('Location: index.php?msg=deleted');
+        exit;
+    }
+
+    if (isset($_POST['toggle_status'])) {
+        $pageId = (int)($_POST['page_id'] ?? 0);
+        $newStatus = ($_POST['new_status'] ?? '') === 'published' ? 'published' : 'draft';
+        $stmt = $pdo->prepare("
+            UPDATE landing_pages
+            SET status = ?, next_scheduled_status = NULL, next_schedule_time = NULL
+            WHERE id = ? AND user_id = ?
+        ");
+        $stmt->execute([$newStatus, $pageId, $userId]);
+        header('Location: index.php?msg=status_updated');
+        exit;
+    }
+
+    if (isset($_POST['duplicate_id'])) {
+        $sourceId = (int)$_POST['duplicate_id'];
+        $newId = duplicateLandingPage($pdo, $sourceId, $userId);
+        header('Location: index.php?msg=' . ($newId ? 'duplicated' : 'error'));
+        exit;
+    }
+
+    if (isset($_POST['add_folder'])) {
+        $folderName = trim((string)($_POST['folder_name'] ?? ''));
+        if ($folderName !== '') {
+            $stmt = $pdo->prepare("INSERT INTO projects (user_id, name) VALUES (?, ?)");
+            $stmt->execute([$userId, $folderName]);
+            header('Location: index.php?msg=folder_added');
+            exit;
+        }
+    }
+
+    if (isset($_POST['delete_folder_id'])) {
+        $folderId = (int)$_POST['delete_folder_id'];
+        $pdo->prepare("DELETE FROM projects WHERE id = ? AND user_id = ?")->execute([$folderId, $userId]);
+        $pdo->prepare("UPDATE landing_pages SET project_id = NULL WHERE project_id = ? AND user_id = ?")->execute([$folderId, $userId]);
+        header('Location: index.php?msg=folder_deleted');
         exit;
     }
 }
 
-// Handle Hapus Folder
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_folder_id'])) {
-    $folder_id = (int)$_POST['delete_folder_id'];
-    
-    // Hapus folder dari database
-    $stmt = $pdo->prepare("DELETE FROM projects WHERE id = ? AND user_id = ?");
-    $stmt->execute([$folder_id, $user['id']]);
-    
-    // Opsional: Kosongkan relasi landing page agar halamannya tidak ikut terhapus
-    $stmtUpdate = $pdo->prepare("UPDATE landing_pages SET project_id = 0 WHERE project_id = ? AND user_id = ?");
-    $stmtUpdate->execute([$folder_id, $user['id']]);
-    
-    header("Location: index.php?msg=folder_deleted");
-    exit;
-}
+$stmtFolders = $pdo->prepare("SELECT id, name FROM projects WHERE user_id = ? ORDER BY name ASC");
+$stmtFolders->execute([$userId]);
+$folders = $stmtFolders->fetchAll(PDO::FETCH_ASSOC);
 
-// Ambil Daftar Folder untuk Filter
-$stmt_folders = $pdo->prepare("SELECT id, name FROM projects WHERE user_id = ? ORDER BY name ASC");
-$stmt_folders->execute([$user['id']]);
-$folders = $stmt_folders->fetchAll(PDO::FETCH_ASSOC);
+$activeFolder = isset($_GET['folder']) ? (int)$_GET['folder'] : 0;
 
-// Tangkap parameter filter folder
-$active_folder = isset($_GET['folder']) ? (int)$_GET['folder'] : 0;
-
-// Ambil Daftar Halaman (dengan logika filter)
-$query = "SELECT lp.*, p.name as project_name FROM landing_pages lp LEFT JOIN projects p ON lp.project_id = p.id WHERE lp.user_id = ?";
-$params = [$user['id']];
-
-if ($active_folder > 0) {
+$query = "
+    SELECT lp.*, p.name AS project_name, pp.clarity_project_id
+    FROM landing_pages lp
+    LEFT JOIN projects p ON lp.project_id = p.id
+    LEFT JOIN pixel_profiles pp ON lp.pixel_profile_id = pp.id
+    WHERE lp.user_id = ?
+";
+$params = [$userId];
+if ($activeFolder > 0) {
     $query .= " AND lp.project_id = ?";
-    $params[] = $active_folder;
+    $params[] = $activeFolder;
 }
-
 $query .= " ORDER BY lp.created_at DESC";
 
 $stmt = $pdo->prepare($query);
 $stmt->execute($params);
 $pages = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Statistik
-$total_pages = count($pages);
-$published_pages = count(array_filter($pages, fn($p) => $p['status'] === 'published'));
-?>
+$totalPages = count($pages);
+$publishedPages = count(array_filter($pages, fn($p) => ($p['status'] ?? '') === 'published'));
+$draftPages = $totalPages - $publishedPages;
 
+$msgMap = [
+    'deleted' => ['type' => 'success', 'text' => 'Halaman berhasil dihapus.'],
+    'status_updated' => ['type' => 'success', 'text' => 'Status publikasi halaman diperbarui.'],
+    'duplicated' => ['type' => 'success', 'text' => 'Salinan halaman berhasil dibuat sebagai Draft.'],
+    'folder_added' => ['type' => 'success', 'text' => 'Folder baru berhasil ditambahkan.'],
+    'folder_deleted' => ['type' => 'success', 'text' => 'Folder dihapus. Halaman di dalamnya tetap tersimpan.'],
+    'error' => ['type' => 'error', 'text' => 'Aksi gagal diproses. Silakan coba lagi.'],
+];
+$flash = $msgMap[$_GET['msg'] ?? ''] ?? null;
+?>
 <!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="utf-8"/>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Dashboard - LP Builder Pro</title>
-    <script src="https://cdn.tailwindcss.com?plugins=forms"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"/>
-    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@100..700" rel="stylesheet"/>
-    <style>
-        body { font-family: 'Inter', sans-serif; }
-        .material-symbols-outlined { font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; }
-        /* Animasi Dropdown */
-        .dropdown-menu { transform-origin: top right; transition: all 0.2s ease; opacity: 0; transform: scale(0.95) translateY(-10px); pointer-events: none; }
-        .dropdown-menu.show { opacity: 1; transform: scale(1) translateY(0); pointer-events: auto; }
-    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Material+Symbols+Outlined:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="assets/admin.css">
 </head>
-<body class="bg-slate-50 min-h-screen pb-20">
-
-    <nav class="bg-white border-b border-slate-200 sticky top-0 z-40">
-        <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-            <div class="flex items-center gap-3">
-                <div class="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-xs shadow-md">LP</div>
-                <h1 class="text-[18px] font-bold text-slate-900 hidden sm:block">Builder Pro</h1>
-            </div>
-            
-            <div class="flex items-center gap-4">
-                <a href="pixels.php" class="text-slate-500 hover:text-blue-600 flex items-center gap-1 transition-colors">
-                    <span class="material-symbols-outlined text-[20px]">analytics</span>
-                    <span class="text-[13px] font-semibold hidden sm:block">Pixel & Tracking</span>
-                </a>
-                <div class="h-6 w-px bg-slate-200"></div>
-                <div class="flex items-center gap-2">
-                    <div class="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-600">
-                        <span class="material-symbols-outlined text-[18px]">person</span>
-                    </div>
-                    <span class="text-[13px] font-semibold text-slate-700 hidden sm:block"><?= htmlspecialchars($user['username']) ?></span>
-                </div>
-                <a href="logout.php" class="text-red-500 hover:text-red-700 ml-2">
-                    <span class="material-symbols-outlined text-[20px]">logout</span>
-                </a>
-            </div>
-        </div>
-    </nav>
-
-    <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 mt-6 sm:mt-8">
-        
-        <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
-            <div>
-                <h2 class="text-[24px] font-bold text-slate-900">Landing Pages</h2>
-                <p class="text-[14px] text-slate-500 mt-1">Kelola semua halaman promosi Anda di sini.</p>
-            </div>
-            
-            <div class="flex gap-3">
-                <a href="pages/builder.php" class="flex-1 sm:flex-none bg-blue-600 text-white font-bold text-[14px] px-5 py-2.5 rounded-xl hover:bg-blue-700 transition-all shadow-md shadow-blue-600/20 flex items-center justify-center gap-2">
-                    <span class="material-symbols-outlined text-[18px]">add</span> Buat Halaman
-                </a>
-            </div>
-        </div>
-
-        <div class="flex overflow-x-auto pb-4 sm:pb-0 sm:grid sm:grid-cols-3 gap-4 mb-8 hide-scrollbar">
-            <div class="bg-white border border-slate-200 p-5 rounded-2xl min-w-[200px] flex-1">
-                <div class="text-slate-500 text-[13px] font-semibold mb-1 flex items-center gap-1"><span class="material-symbols-outlined text-[16px]">description</span> Total Halaman</div>
-                <div class="text-[28px] font-bold text-slate-900"><?= $total_pages ?></div>
-            </div>
-            <div class="bg-white border border-slate-200 p-5 rounded-2xl min-w-[200px] flex-1">
-                <div class="text-green-600 text-[13px] font-semibold mb-1 flex items-center gap-1"><span class="material-symbols-outlined text-[16px]">public</span> Publik / Aktif</div>
-                <div class="text-[28px] font-bold text-slate-900"><?= $published_pages ?></div>
-            </div>
-            <div class="bg-white border border-slate-200 p-5 rounded-2xl min-w-[200px] flex-1">
-                <div class="text-slate-500 text-[13px] font-semibold mb-1 flex items-center gap-1"><span class="material-symbols-outlined text-[16px]">draft</span> Draft</div>
-                <div class="text-[28px] font-bold text-slate-900"><?= $total_pages - $published_pages ?></div>
-            </div>
-        </div>
-
-        <div class="flex items-center gap-2 overflow-x-auto pb-4 mb-2 hide-scrollbar">
-            <a href="index.php" class="whitespace-nowrap px-4 py-2 rounded-xl text-[13px] font-semibold transition-colors <?= $active_folder === 0 ? 'bg-slate-800 text-white shadow-md' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50' ?>">
-                Semua Halaman
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a href="index.php" class="brand">
+                <span class="brand-mark">LP</span>
+                <span>LP Builder Pro</span>
             </a>
-            <!-- Tombol Tambah Folder -->
-            <button onclick="document.getElementById('modalAddFolder').classList.remove('hidden')" class="whitespace-nowrap flex items-center gap-1.5 px-4 py-2 rounded-xl text-[13px] font-semibold bg-green-50 text-green-600 hover:bg-green-100 border border-green-100 transition-colors">
-                <span class="material-symbols-outlined text-[16px]">create_new_folder</span>
-                Folder Baru
-            </button>         
-            <?php foreach ($folders as $f): ?>
-    <div class="relative flex items-center">
-        <a href="index.php?folder=<?= $f['id'] ?>" class="whitespace-nowrap flex items-center gap-1.5 px-4 py-2 rounded-xl text-[13px] font-semibold transition-colors <?= $active_folder === $f['id'] ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50' ?>">
-            <span class="material-symbols-outlined text-[16px] <?= $active_folder === $f['id'] ? 'text-blue-200' : 'text-slate-400' ?>">folder</span>
-            <?= htmlspecialchars($f['name']) ?>
-        </a>
-        
-        <!-- Tombol silang untuk hapus (hanya muncul saat folder diklik/aktif) -->
-        <?php if ($active_folder === $f['id']): ?>
-        <form method="POST" class="absolute -top-2 -right-2" onsubmit="return confirm('Hapus folder ini? (Landing page di dalamnya akan tetap aman)');">
-            <input type="hidden" name="delete_folder_id" value="<?= $f['id'] ?>">
-            <button type="submit" class="w-5 h-5 bg-red-500 hover:bg-red-600 text-white rounded-full flex items-center justify-center shadow-sm transition-colors border-2 border-slate-50">
-                <span class="material-symbols-outlined text-[12px]">close</span>
-            </button>
-        </form>
+
+            <div class="topbar-actions">
+                <a href="pixels.php" class="btn btn-ghost" title="Kelola Meta Pixel, CAPI & Clarity">
+                    <span class="material-symbols-outlined" aria-hidden="true">analytics</span>
+                    <span class="hide-mobile">Pixel & Tracking</span>
+                </a>
+                <div class="divider-v" aria-hidden="true"></div>
+                <span style="font-size:13px;font-weight:600;color:var(--ink-secondary);padding:0 4px;" class="hide-mobile">
+                    <?= htmlspecialchars((string)$user['username'], ENT_QUOTES, 'UTF-8') ?>
+                </span>
+                <form action="actions/logout.php" method="POST" style="margin:0;">
+                    <?= csrfField() ?>
+                    <button type="submit" class="btn btn-danger-soft btn-icon" title="Keluar" aria-label="Keluar dari akun">
+                        <span class="material-symbols-outlined" aria-hidden="true">logout</span>
+                    </button>
+                </form>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <?php if ($flash): ?>
+            <div class="banner banner-<?= $flash['type'] ?>" role="status">
+                <div class="banner-content">
+                    <span class="material-symbols-outlined" aria-hidden="true"><?= $flash['type'] === 'error' ? 'error' : 'check_circle' ?></span>
+                    <span><?= htmlspecialchars($flash['text'], ENT_QUOTES, 'UTF-8') ?></span>
+                </div>
+                <a href="index.php<?= $activeFolder > 0 ? '?folder=' . $activeFolder : '' ?>" class="btn btn-ghost btn-icon" aria-label="Tutup pesan">
+                    <span class="material-symbols-outlined" aria-hidden="true">close</span>
+                </a>
+            </div>
         <?php endif; ?>
-    </div>
-<?php endforeach; ?>
+
+        <div class="page-head">
+            <div>
+                <h1 class="page-title">Landing Pages</h1>
+                <div class="summary-strip" style="margin-top:6px;">
+                    <span>Total: <strong style="color:var(--ink);"><?= $totalPages ?></strong></span>
+                    <span aria-hidden="true">·</span>
+                    <span>Aktif: <strong style="color:var(--success-ink);"><?= $publishedPages ?></strong></span>
+                    <span aria-hidden="true">·</span>
+                    <span>Draft: <strong style="color:var(--ink-secondary);"><?= $draftPages ?></strong></span>
+                </div>
+            </div>
+
+            <a href="pages/builder.php" class="btn btn-primary">
+                <span class="material-symbols-outlined" aria-hidden="true">add</span>
+                <span>Buat Halaman</span>
+            </a>
+        </div>
+
+        <div class="toolbar-row">
+            <div class="chip-row" role="navigation" aria-label="Filter folder">
+                <a href="index.php" class="chip <?= $activeFolder === 0 ? 'is-active' : '' ?>">
+                    Semua Halaman
+                </a>
+
+                <?php foreach ($folders as $f):
+                    $fid = (int)$f['id'];
+                    $isActive = ($activeFolder === $fid);
+                ?>
+                    <a href="index.php?folder=<?= $fid ?>" class="chip <?= $isActive ? 'is-active' : '' ?>">
+                        <span class="material-symbols-outlined" aria-hidden="true">folder</span>
+                        <span><?= htmlspecialchars((string)$f['name'], ENT_QUOTES, 'UTF-8') ?></span>
+                    </a>
+                <?php endforeach; ?>
+
+                <button type="button" class="chip chip-add" onclick="openFolderModal()">
+                    <span class="material-symbols-outlined" aria-hidden="true">create_new_folder</span>
+                    <span>Folder Baru</span>
+                </button>
+            </div>
+
+            <?php if ($activeFolder > 0): ?>
+                <form method="POST" onsubmit="return confirm('Hapus folder aktif ini? Halaman di dalamnya tidak ikut terhapus.');" style="margin:0;">
+                    <?= csrfField() ?>
+                    <input type="hidden" name="delete_folder_id" value="<?= $activeFolder ?>">
+                    <button type="submit" class="btn btn-danger-soft">
+                        <span class="material-symbols-outlined" aria-hidden="true">folder_delete</span>
+                        <span>Hapus Folder Ini</span>
+                    </button>
+                </form>
+            <?php endif; ?>
         </div>
 
         <?php if (empty($pages)): ?>
-            <div class="bg-white border border-slate-200 rounded-2xl p-12 text-center">
-                <div class="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center mx-auto mb-4 text-slate-400">
-                    <span class="material-symbols-outlined text-[32px]">post_add</span>
+            <div class="card empty-box">
+                <div class="empty-icon">
+                    <span class="material-symbols-outlined" style="font-size:26px;" aria-hidden="true">post_add</span>
                 </div>
-                <h3 class="text-[16px] font-bold text-slate-900 mb-1">Belum ada halaman</h3>
-                <p class="text-[14px] text-slate-500 mb-6">Mulai buat landing page pertama Anda sekarang.</p>
-                <a href="pages/builder.php" class="inline-flex bg-blue-600 text-white font-bold text-[14px] px-6 py-2.5 rounded-xl hover:bg-blue-700 transition-all">Buat Halaman Baru</a>
+                <h2 class="empty-title"><?= $activeFolder > 0 ? 'Folder ini belum berisi halaman' : 'Belum ada landing page' ?></h2>
+                <p class="empty-desc">
+                    <?= $activeFolder > 0
+                        ? 'Buat halaman baru atau pindahkan halaman yang ada ke folder ini lewat pengaturan editor.'
+                        : 'Buat halaman pertama Anda menggunakan Visual Builder atau Mode Pure HTML.' ?>
+                </p>
+                <a href="pages/builder.php" class="btn btn-primary">
+                    <span class="material-symbols-outlined" aria-hidden="true">add</span>
+                    <span>Buat Halaman Baru</span>
+                </a>
             </div>
         <?php else: ?>
-            <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-visible">
-                <?php foreach ($pages as $p): ?>
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 border-b border-slate-100 hover:bg-slate-50 transition-colors gap-4">
-                    
-                    <div class="flex items-start gap-3 sm:gap-4 flex-1 min-w-0">
-                        <div class="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 mt-1 sm:mt-0">
-                            <span class="material-symbols-outlined text-[20px] sm:text-[24px]">web</span>
-                        </div>
-                        <div class="min-w-0 flex-1">
-                            <div class="flex items-center gap-2">
-                                <h3 class="text-[15px] sm:text-[16px] font-bold text-slate-900 truncate"><?= htmlspecialchars($p['title']) ?></h3>
-                                
-                                <?php if (!empty($p['project_name'])): ?>
-                                    <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold border border-slate-200 uppercase flex items-center gap-1">
-                                        <span class="material-symbols-outlined text-[12px]">folder</span> <?= htmlspecialchars($p['project_name']) ?>
-                                    </span>
-                                <?php endif; ?>
+            <div class="card">
+                <?php foreach ($pages as $p):
+                    $pid = (int)$p['id'];
+                    $isPub = (($p['status'] ?? '') === 'published');
+                    $clarityId = trim((string)($p['clarity_project_id'] ?? ''));
+                ?>
+                    <div class="list-row">
+                        <div class="row-main">
+                            <div class="row-icon" aria-hidden="true">
+                                <span class="material-symbols-outlined"><?= !empty($p['is_pure_html']) ? 'code' : 'web' ?></span>
                             </div>
-                            
-                            <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1 text-[12px] sm:text-[13px] text-slate-500">
-                                <a href="<?= $p['slug'] ?>" target="_blank" class="text-blue-600 hover:underline flex items-center gap-1 truncate max-w-[150px] sm:max-w-xs">
-                                    <span class="material-symbols-outlined text-[14px]">link</span> /<?= $p['slug'] ?>
-                                </a>
-                                <span class="hidden sm:inline w-1 h-1 rounded-full bg-slate-300"></span>
-                                <span class="hidden sm:inline flex items-center gap-1"><span class="material-symbols-outlined text-[14px]">calendar_today</span> <?= date('d M Y', strtotime($p['created_at'])) ?></span>
+                            <div class="row-body">
+                                <div class="row-title-line">
+                                    <h2 class="row-title"><?= htmlspecialchars((string)$p['title'], ENT_QUOTES, 'UTF-8') ?></h2>
+                                    <?php if (!empty($p['project_name'])): ?>
+                                        <span class="badge badge-draft">
+                                            <span class="material-symbols-outlined" style="font-size:14px;" aria-hidden="true">folder</span>
+                                            <?= htmlspecialchars((string)$p['project_name'], ENT_QUOTES, 'UTF-8') ?>
+                                        </span>
+                                    <?php endif; ?>
+                                    <?php if (!empty($p['is_pure_html'])): ?>
+                                        <span class="badge badge-info">Pure HTML</span>
+                                    <?php endif; ?>
+                                </div>
+
+                                <div class="row-meta">
+                                    <a href="<?= htmlspecialchars((string)$p['slug'], ENT_QUOTES, 'UTF-8') ?>" target="_blank" rel="noopener" class="slug-link">
+                                        <span class="material-symbols-outlined" style="font-size:15px;" aria-hidden="true">open_in_new</span>
+                                        <span>/<?= htmlspecialchars((string)$p['slug'], ENT_QUOTES, 'UTF-8') ?></span>
+                                    </a>
+                                    <?php if (!empty($p['created_at'])): ?>
+                                        <span aria-hidden="true">·</span>
+                                        <span><?= date('d M Y', strtotime((string)$p['created_at'])) ?></span>
+                                    <?php endif; ?>
+                                    <?php if (!empty($p['next_schedule_time']) && !empty($p['next_scheduled_status'])): ?>
+                                        <span aria-hidden="true">·</span>
+                                        <span>Jadwal <?= $p['next_scheduled_status'] === 'published' ? 'Publish' : 'Draft' ?>: <?= date('d M H:i', strtotime((string)$p['next_schedule_time'])) ?></span>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="row-actions">
+                            <span class="badge <?= $isPub ? 'badge-published' : 'badge-draft' ?>">
+                                <span class="material-symbols-outlined" style="font-size:14px;" aria-hidden="true"><?= $isPub ? 'check_circle' : 'edit_note' ?></span>
+                                <?= $isPub ? 'Aktif' : 'Draft' ?>
+                            </span>
+
+                            <a href="pages/builder.php?id=<?= $pid ?>" class="btn btn-secondary">
+                                <span class="material-symbols-outlined" aria-hidden="true">edit</span>
+                                <span>Edit</span>
+                            </a>
+
+                            <div class="menu-wrap">
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost btn-icon menu-trigger"
+                                    aria-haspopup="true"
+                                    aria-expanded="false"
+                                    aria-controls="drop-<?= $pid ?>"
+                                    aria-label="Opsi halaman <?= htmlspecialchars((string)$p['title'], ENT_QUOTES, 'UTF-8') ?>"
+                                    onclick="toggleDropdown(<?= $pid ?>, this)"
+                                >
+                                    <span class="material-symbols-outlined" aria-hidden="true">more_vert</span>
+                                </button>
+
+                                <div id="drop-<?= $pid ?>" class="dropdown-menu" role="menu">
+                                    <form method="POST" style="margin:0;">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="toggle_status" value="1">
+                                        <input type="hidden" name="page_id" value="<?= $pid ?>">
+                                        <input type="hidden" name="new_status" value="<?= $isPub ? 'draft' : 'published' ?>">
+                                        <button type="submit" class="menu-item" role="menuitem">
+                                            <span class="material-symbols-outlined" aria-hidden="true"><?= $isPub ? 'visibility_off' : 'publish' ?></span>
+                                            <span>Jadikan <?= $isPub ? 'Draft' : 'Aktif' ?></span>
+                                        </button>
+                                    </form>
+
+                                    <a href="pages/preview.php?id=<?= $pid ?>" target="_blank" rel="noopener" class="menu-item" role="menuitem">
+                                        <span class="material-symbols-outlined" aria-hidden="true">visibility</span>
+                                        <span>Lihat Pratinjau</span>
+                                    </a>
+
+                                    <form method="POST" style="margin:0;">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="duplicate_id" value="<?= $pid ?>">
+                                        <button type="submit" class="menu-item" role="menuitem">
+                                            <span class="material-symbols-outlined" aria-hidden="true">content_copy</span>
+                                            <span>Duplikat Halaman</span>
+                                        </button>
+                                    </form>
+
+                                    <a href="pages/export_html.php?id=<?= $pid ?>" class="menu-item" role="menuitem">
+                                        <span class="material-symbols-outlined" aria-hidden="true">download</span>
+                                        <span>Export HTML</span>
+                                    </a>
+
+                                    <?php if ($clarityId !== ''): ?>
+                                        <div class="menu-sep" role="separator"></div>
+                                        <a href="https://clarity.microsoft.com/projects/view/<?= rawurlencode($clarityId) ?>/dashboard" target="_blank" rel="noopener" class="menu-item" role="menuitem">
+                                            <span class="material-symbols-outlined" aria-hidden="true">insights</span>
+                                            <span>Clarity Heatmap</span>
+                                        </a>
+                                    <?php endif; ?>
+
+                                    <div class="menu-sep" role="separator"></div>
+                                    <form method="POST" style="margin:0;" onsubmit="return confirm('Hapus halaman ini secara permanen?');">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="delete_id" value="<?= $pid ?>">
+                                        <button type="submit" class="menu-item danger" role="menuitem">
+                                            <span class="material-symbols-outlined" aria-hidden="true">delete</span>
+                                            <span>Hapus Halaman</span>
+                                        </button>
+                                    </form>
+                                </div>
                             </div>
                         </div>
                     </div>
-
-                    <div class="flex items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto border-t sm:border-0 border-slate-100 pt-3 sm:pt-0">
-                        
-                        <span class="px-2.5 py-1 rounded-lg text-[11px] sm:text-[12px] font-bold uppercase tracking-wider <?= $p['status'] == 'published' ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-600' ?> mr-auto sm:mr-2">
-                            <?= $p['status'] == 'published' ? 'Aktif' : 'Draft' ?>
-                        </span>
-
-                        <a href="pages/builder.php?id=<?= $p['id'] ?>" class="hidden sm:flex px-4 py-2 bg-slate-100 text-slate-700 text-[13px] font-bold rounded-xl hover:bg-blue-600 hover:text-white transition-colors items-center gap-1">
-                            <span class="material-symbols-outlined text-[16px]">edit</span> Edit
-                        </a>
-                        <a href="pages/builderhp.php?id=<?= $p['id'] ?>" class="sm:hidden px-4 py-2 bg-blue-50 text-blue-700 text-[13px] font-bold rounded-xl hover:bg-blue-100 transition-colors flex items-center gap-1">
-                            <span class="material-symbols-outlined text-[16px]">edit_document</span> Edit
-                        </a>
-
-                        <div class="relative">
-                            <button type="button" onclick="toggleDropdown(<?= $p['id'] ?>)" class="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors focus:outline-none">
-                                <span class="material-symbols-outlined">more_vert</span>
-                            </button>
-                            
-                            <div id="drop-<?= $p['id'] ?>" class="dropdown-menu absolute right-0 mt-2 w-48 bg-white border border-slate-200 rounded-xl shadow-lg shadow-slate-200/50 py-1 z-50">
-                                <form method="POST">
-                                    <input type="hidden" name="toggle_status" value="1">
-                                    <input type="hidden" name="page_id" value="<?= $p['id'] ?>">
-                                    <input type="hidden" name="new_status" value="<?= $p['status'] === 'published' ? 'draft' : 'published' ?>">
-                                    <button type="submit" class="w-full flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium text-slate-700 hover:bg-slate-50 hover:text-blue-600 text-left">
-                                        <span class="material-symbols-outlined text-[18px]">
-                                            <?= $p['status'] === 'published' ? 'visibility_off' : 'publish' ?>
-                                        </span> 
-                                        Jadikan <?= $p['status'] === 'published' ? 'Draft' : 'Publish' ?>
-                                    </button>
-                                </form>
-                                <a href="preview.php?id=<?= $p['id'] ?>" target="_blank" class="flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium text-slate-700 hover:bg-slate-50 hover:text-blue-600">
-                                    <span class="material-symbols-outlined text-[18px]">visibility</span> Lihat Pratinjau
-                                </a>
-                                <a href="pages/export_html.php?id=<?= $p['id'] ?>" class="flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium text-slate-700 hover:bg-slate-50 hover:text-blue-600">
-                                    <span class="material-symbols-outlined text-[18px]">html</span> Export HTML
-                                </a>
-                                <div class="h-px bg-slate-100 my-1"></div>
-                                <a href="https://clarity.microsoft.com/" target="_blank" class="flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium text-slate-700 hover:bg-orange-50 hover:text-orange-600">
-                                    <span class="material-symbols-outlined text-[18px]">local_fire_department</span> Lihat Heatmap
-                                </a>
-                                <div class="h-px bg-slate-100 my-1"></div>
-                                <form method="POST" onsubmit="return confirm('Yakin ingin menghapus halaman ini secara permanen?');">
-                                    <input type="hidden" name="delete_id" value="<?= $p['id'] ?>">
-                                    <button type="submit" class="w-full flex items-center gap-2 px-4 py-2.5 text-[13px] font-medium text-red-600 hover:bg-red-50 text-left">
-                                        <span class="material-symbols-outlined text-[18px]">delete</span> Hapus Halaman
-                                    </button>
-                                </form>
-                            </div>
-                        </div>
-
-                    </div>
-                </div>
                 <?php endforeach; ?>
             </div>
         <?php endif; ?>
-    </div>
+    </main>
 
     <!-- Modal Tambah Folder -->
-<div id="modalAddFolder" class="hidden fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 transition-opacity">
-    <div class="bg-white rounded-2xl p-6 w-full max-w-sm shadow-xl">
-        <div class="flex items-center justify-between mb-4">
-            <h3 class="text-[18px] font-bold text-slate-900">Buat Folder Baru</h3>
-            <button onclick="document.getElementById('modalAddFolder').classList.add('hidden')" class="text-slate-400 hover:text-slate-600">
-                <span class="material-symbols-outlined">close</span>
-            </button>
+    <div id="modalAddFolder" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="folderModalTitle" aria-hidden="true">
+        <div class="modal-panel" style="max-width:400px;">
+            <div class="modal-head">
+                <h2 class="modal-title" id="folderModalTitle">Buat Folder Baru</h2>
+                <button type="button" class="btn btn-ghost btn-icon" onclick="closeFolderModal()" aria-label="Tutup dialog">
+                    <span class="material-symbols-outlined" aria-hidden="true">close</span>
+                </button>
+            </div>
+            <form method="POST" style="margin:0;">
+                <?= csrfField() ?>
+                <input type="hidden" name="add_folder" value="1">
+                <div class="modal-body">
+                    <div class="field">
+                        <label class="label" for="folderNameInput">Nama Folder</label>
+                        <input
+                            type="text"
+                            id="folderNameInput"
+                            name="folder_name"
+                            class="input"
+                            placeholder="Contoh: Kampanye Buku Islami"
+                            required
+                        >
+                    </div>
+                </div>
+                <div class="modal-foot">
+                    <button type="button" class="btn btn-secondary" onclick="closeFolderModal()">Batal</button>
+                    <button type="submit" class="btn btn-primary">Simpan Folder</button>
+                </div>
+            </form>
         </div>
-        <form method="POST">
-            <input type="hidden" name="add_folder" value="1">
-            <div class="mb-5">
-                <label class="block text-[13px] font-semibold text-slate-700 mb-1.5">Nama Folder</label>
-                <input type="text" name="folder_name" required class="w-full border border-slate-200 rounded-xl px-4 py-2.5 text-[14px] focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none transition-all" placeholder="Contoh: Edu Muslim Project">
-            </div>
-            <div class="flex gap-3 justify-end">
-                <button type="button" onclick="document.getElementById('modalAddFolder').classList.add('hidden')" class="px-4 py-2 text-[14px] font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors">Batal</button>
-                <button type="submit" class="px-4 py-2 text-[14px] font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors shadow-md shadow-blue-600/20">Simpan Folder</button>
-            </div>
-        </form>
     </div>
-</div>
 
     <script>
-        function toggleDropdown(id) {
-            const dropdown = document.getElementById('drop-' + id);
-            const isShowing = dropdown.classList.contains('show');
-            
-            // Tutup semua dropdown yang sedang terbuka
-            document.querySelectorAll('.dropdown-menu').forEach(el => {
-                el.classList.remove('show');
+        function closeAllDropdowns() {
+            document.querySelectorAll('.dropdown-menu.is-open').forEach(function (el) {
+                el.classList.remove('is-open');
             });
-            
-            // Jika sebelumnya tertutup, buka dropdown yang diklik
-            if (!isShowing) {
-                dropdown.classList.add('show');
+            document.querySelectorAll('.menu-trigger[aria-expanded="true"]').forEach(function (btn) {
+                btn.setAttribute('aria-expanded', 'false');
+            });
+        }
+
+        function toggleDropdown(id, triggerBtn) {
+            const dropdown = document.getElementById('drop-' + id);
+            const wasOpen = dropdown.classList.contains('is-open');
+            closeAllDropdowns();
+            if (!wasOpen) {
+                dropdown.classList.add('is-open');
+                triggerBtn.setAttribute('aria-expanded', 'true');
             }
         }
 
-        // Tutup dropdown saat klik di luar area
-        document.addEventListener('click', function(event) {
-            if (!event.target.closest('.relative')) {
-                document.querySelectorAll('.dropdown-menu').forEach(el => {
-                    el.classList.remove('show');
-                });
+        function openFolderModal() {
+            closeAllDropdowns();
+            const modal = document.getElementById('modalAddFolder');
+            modal.classList.add('is-open');
+            modal.setAttribute('aria-hidden', 'false');
+            setTimeout(function () {
+                document.getElementById('folderNameInput').focus();
+            }, 40);
+        }
+
+        function closeFolderModal() {
+            const modal = document.getElementById('modalAddFolder');
+            modal.classList.remove('is-open');
+            modal.setAttribute('aria-hidden', 'true');
+        }
+
+        document.addEventListener('click', function (e) {
+            if (!e.target.closest('.menu-wrap')) {
+                closeAllDropdowns();
+            }
+            const modal = document.getElementById('modalAddFolder');
+            if (e.target === modal) {
+                closeFolderModal();
+            }
+        });
+
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') {
+                closeAllDropdowns();
+                closeFolderModal();
             }
         });
     </script>
