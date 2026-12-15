@@ -215,9 +215,11 @@ function generateFullHTML($page, $elements) {
 
     // Meta Pixel
     if (!empty($pix['pixel_id']) && $is_published) {
+        $extra_track = ($meta_event_name !== 'PageView')
+            ? "\n    fbq('track', '" . addslashes($meta_event_name) . "');"
+            : '';
         $html .= '
 <script>
-setTimeout(function() {
     !function(f,b,e,v,n,t,s)
     {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
     n.callMethod.apply(n,arguments):n.queue.push(arguments)};
@@ -228,8 +230,7 @@ setTimeout(function() {
     \'https://connect.facebook.net/en_US/fbevents.js\');
 
     fbq(\'init\', \'' . htmlspecialchars($pix['pixel_id']) . '\');
-    fbq(\'track\', \'' . addslashes($meta_event_name) . '\');
-}, 1500);
+    fbq(\'track\', \'PageView\');' . $extra_track . '
 </script>
 <noscript><img height="1" width="1" style="display:none" src="https://www.facebook.com/tr?id=' . htmlspecialchars($pix['pixel_id']) . '&ev=' . urlencode($meta_event_name) . '&noscript=1"/></noscript>';
     }
